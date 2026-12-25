@@ -2273,6 +2273,7 @@ public:
         }
         // The interval belonged to this session's presents (PresentInterval).
         Tegra::g_nx2_guest_frame_interval_ns.store(0, std::memory_order_relaxed);
+        Tegra::FlushPeriodicTelemetry(std::chrono::steady_clock::now(), true);
     }
 
 private:
@@ -2434,6 +2435,7 @@ private:
             if (const u32 fence_id = ~w[22]; fence_id < 192 &&
                 !system.Host1x().GetSyncpointManager().IsReadyGuest(fence_id, w[24])) {
                 ++m_stats.ran_ahead;
+                Tegra::g_telemetry_frames_ahead.fetch_add(1, std::memory_order_relaxed);
             }
             if (m_stats.last_present != std::chrono::steady_clock::time_point{}) {
                 const auto elapsed = entered - m_stats.last_present;
@@ -2468,6 +2470,7 @@ private:
                          m_active_display_hz);
                 m_stats = {.last_present = entered};
             }
+            Tegra::FlushPeriodicTelemetry(std::chrono::steady_clock::now());
         }
         constexpr u64 AvailableSlots = 0x7fff;
         TipcReplyWords(ctx, {static_cast<u32>(AvailableSlots),
@@ -2561,6 +2564,7 @@ private:
     bool m_present_online_locked{};
     bool m_unpaced_cap_logged{};
     u64 m_swap_word{};
+    bool m_swap_logged{};
 
     // Mario Kart World's 60 FPS mode with the 30 FPS fallback (loader/nso.cpp): the game reads its
     // frame mode from `address` each frame. Three frames in a row over 19 ms at 60 switch it to 30
@@ -2894,12 +2898,17 @@ private:
             return std::nullopt;
         }
         const u64 swap_key = (u64{m_active_display_hz} << 32) | timing;
-        if (swap_key != std::exchange(m_swap_word, swap_key)) {
-            LOG_INFO(Service,
-                     "nx2:vi2 present #{} swap interval {} at {} Hz (display {} Hz, target {} fps), "
-                     "FPS limit {} (word 12 = {:#x})",
-                     m_presents, swap_interval, requested_refresh, m_active_display_hz,
-                     effective_rate, fps_limit, timing);
+        if (const u64 prev_swap_key = std::exchange(m_swap_word, swap_key);
+            swap_key != prev_swap_key) {
+            Tegra::g_telemetry_pace_switches.fetch_add(1, std::memory_order_relaxed);
+            if (!m_swap_logged) {
+                m_swap_logged = true;
+                LOG_INFO(Service,
+                         "nx2:vi2 present #{} swap interval {} at {} Hz (display {} Hz, target {} "
+                         "fps), FPS limit {} (word 12 = {:#x})",
+                         m_presents, swap_interval, requested_refresh, m_active_display_hz,
+                         effective_rate, fps_limit, timing);
+            }
         }
         const auto vblank_interval =
             event_rate    ? std::chrono::nanoseconds{1'000'000'000LL / Nx2VsyncRateHz(online_locked)}
@@ -3842,7 +3851,7 @@ private:
     };
 
     static constexpr u32 NoSyncpoint = ~0U;
-    static constexpr size_t MaxDecodedAhead = 2; // decoded frames held while no image is free
+    static constexpr size_t MaxDecodedAhead = 5; // decoded frames buffered ahead to absorb software decode jitter
     static constexpr u32 HostSyncpoints = 192;   // Tegra::Host1x::SyncpointManager
     static constexpr u32 MaxDroppedInARow = 30; // see DropOvertakenFrames
     // A client holding more output images than this queues frames and shows each at its own

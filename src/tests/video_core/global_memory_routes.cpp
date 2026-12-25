@@ -354,7 +354,8 @@ TEST_CASE("NVIDIA compute uses single-candidate routes except for the #619 shade
     profile.unified_descriptor_binding = true;
     profile.min_ssbo_alignment = 16;
     profile.select_global_memory_buffer = true;
-    const auto emit = [&](Stage stage, u64 hash, bool single, bool use_pipeline_policy) {
+    const auto emit = [&](Stage stage, u64 hash, bool single, bool use_pipeline_policy,
+                          bool select = true) {
         Fixture fixture;
         fixture.program.stage = stage;
         fixture.program.info.is_task = stage == Stage::Task;
@@ -370,15 +371,21 @@ TEST_CASE("NVIDIA compute uses single-candidate routes except for the #619 shade
         if (use_pipeline_policy) {
             return Vulkan::EmitPipelineShader(profile, {}, fixture.program, bindings, hash);
         }
-        return Backend::SPIRV::EmitSPIRV(profile, {}, fixture.program, bindings);
+        Profile direct{profile};
+        direct.select_global_memory_buffer = select;
+        return Backend::SPIRV::EmitSPIRV(direct, {}, fixture.program, bindings);
     };
 
     const auto all_buffers{emit(Stage::Compute, ordinary, true, false)};
     CHECK(emit(Stage::Compute, 0xf98012dc9a4465ffULL, true, true) == all_buffers);
     CHECK(emit(Stage::Compute, 0xe78efceda31f97a8ULL, true, true) == all_buffers);
     CHECK(emit(Stage::Compute, ordinary, false, true) == all_buffers);
-    for (Stage stage : {Stage::Task, Stage::Mesh}) {
-        CHECK(emit(stage, ordinary, true, true) == emit(stage, ordinary, true, false));
+    // Graphics keeps its candidate routes (#1807), except the #619 programs keep the select form
+    for (Stage stage : {Stage::VertexB, Stage::Fragment, Stage::Task, Stage::Mesh}) {
+        CHECK(emit(stage, ordinary, true, true) == emit(stage, ordinary, true, false, false));
+    }
+    for (u64 hash : {0xf98012dc9a4465ffULL, 0xe78efceda31f97a8ULL}) {
+        CHECK(emit(Stage::VertexB, hash, true, true) == emit(Stage::VertexB, hash, true, false));
     }
     const auto single{emit(Stage::Compute, ordinary, true, true)};
     const auto selections{SelectionsPerFunction(single)};

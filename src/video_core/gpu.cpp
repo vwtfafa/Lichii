@@ -15,7 +15,12 @@
 #include <optional>
 #include <span>
 #include <string_view>
+#include <thread>
 #include <utility>
+
+#if defined(_M_X64) || defined(__x86_64__)
+#include <immintrin.h>
+#endif
 
 #include <boost/container/small_vector.hpp>
 
@@ -225,7 +230,7 @@ struct GPU::Impl {
     template <typename Func>
     [[nodiscard]] u64 RequestSyncOperation(Func&& action, bool needs_render_sync = true) {
         std::unique_lock lck{sync_request_mutex};
-        if (sync_requests_dropped) {
+        if (sync_requests_dropped.load(std::memory_order_acquire)) {
             return 0;
         }
         sync_requests.push_back(SyncRequest{std::forward<Func>(action), needs_render_sync});
@@ -243,17 +248,37 @@ struct GPU::Impl {
         if (fence == 0) {
             return false;
         }
+        const auto done = [this, fence] {
+            return current_sync_fence.load(std::memory_order_acquire) >= fence;
+        };
+        const auto dropped = [this] {
+            return sync_requests_dropped.load(std::memory_order_acquire);
+        };
+        if (done() || dropped()) {
+            return done();
+        }
+        for (int i = 0; i < 200; ++i) {
+#if defined(_M_X64) || defined(__x86_64__)
+            _mm_pause();
+#else
+            std::this_thread::yield();
+#endif
+            if (done() || dropped()) {
+                return done();
+            }
+        }
         std::unique_lock lck{sync_request_mutex};
-        if (CurrentSyncRequestFence() < fence && !sync_requests_dropped) {
+        if (!done() && !dropped()) {
             ++sync_request_waiters;
             SCOPE_EXIT {
                 --sync_request_waiters;
             };
             sync_request_cv.wait(lck, [this, fence] {
-                return CurrentSyncRequestFence() >= fence || sync_requests_dropped;
+                return current_sync_fence.load(std::memory_order_acquire) >= fence ||
+                       sync_requests_dropped.load(std::memory_order_acquire);
             });
         }
-        return CurrentSyncRequestFence() >= fence;
+        return done();
     }
 
     template <typename Func>
@@ -277,13 +302,13 @@ struct GPU::Impl {
             return false;
         }
         std::scoped_lock lck{sync_request_mutex};
-        return !sync_requests_dropped && !sync_requests.empty();
+        return !sync_requests_dropped.load(std::memory_order_acquire) && !sync_requests.empty();
     }
 
     void FailSyncRequests(std::string_view reason) {
         {
             std::scoped_lock lock{sync_request_mutex};
-            sync_requests_dropped = true;
+            sync_requests_dropped.store(true, std::memory_order_release);
             if (sync_request_failed.exchange(true, std::memory_order_acq_rel)) {
                 return;
             }
@@ -310,7 +335,7 @@ struct GPU::Impl {
             return;
         }
         std::unique_lock lck{sync_request_mutex};
-        while (!sync_requests_dropped && !sync_requests.empty()) {
+        while (!sync_requests_dropped.load(std::memory_order_acquire) && !sync_requests.empty()) {
             auto request = std::move(sync_requests.front());
             sync_requests.pop_front();
             lck.unlock();
@@ -405,7 +430,7 @@ struct GPU::Impl {
             // may refer to their waiters' frames, and release the waiters.
             std::scoped_lock requests_lock{sync_request_mutex};
             sync_requests.clear();
-            sync_requests_dropped = true;
+            sync_requests_dropped.store(true, std::memory_order_release);
         }
         sync_request_cv.notify_all();
         std::unique_lock lk{sync_mutex};
@@ -466,13 +491,9 @@ struct GPU::Impl {
             return raster_area;
         }
         raster_area.preemtive = true;
-        // A guest CPU read of GPU-written memory (reactive flushing): count them, they decide
-        // whether buffer data must be copied back at every fence (EDEN_NX2_BUFFER_DOWNLOADS).
-        if (static std::atomic<u64> reads{}; (reads.fetch_add(1, std::memory_order_relaxed) & 63) == 0) {
-            LOG_INFO(HW_GPU, "CPU read of GPU-written memory [{:#x}, {:#x}) ({} so far)",
-                     raster_area.start_address, raster_area.end_address,
-                     reads.load(std::memory_order_relaxed));
-        }
+        // A guest CPU read of GPU-written memory (reactive flushing): counted and reported by the
+        // 10s telemetry instead of logging on every read.
+        Tegra::g_telemetry_on_cpu_reads.fetch_add(1, std::memory_order_relaxed);
         namespace AsyncReadback = VideoCore::AsyncReadback;
         const u64 request = AsyncReadback::Now();
         const u64 area_size = raster_area.end_address - raster_area.start_address;
@@ -701,7 +722,8 @@ struct GPU::Impl {
     std::condition_variable sync_request_cv;
     u32 sync_request_waiters{};
     /// The GPU threads stopped and the requests were dropped (NotifyShutdown, under the mutex).
-    bool sync_requests_dropped{};
+    /// Atomic: the fence wait checks it before taking the mutex.
+    std::atomic<bool> sync_requests_dropped{};
     std::atomic_bool sync_request_failed{};
 
     /// InvalidateGPUCache: the writes it gathered and is applying, on each thread doing so.

@@ -10,8 +10,11 @@
 // epilogue (reached by every invocation, see structured_control_flow.cpp) hands them to Vulkan.
 
 #include <algorithm>
+#include <bit>
+#include <cstdint>
 #include <optional>
 #include <span>
+#include <utility>
 #include <vector>
 
 #include "shader_recompiler/backend/spirv/emit_spirv.h"
@@ -42,6 +45,41 @@ Id PayloadWord(EmitContext& ctx, Id index) {
 
 Id SharedWord(EmitContext& ctx, Id array, Id index) {
     return ctx.OpAccessChain(ctx.mesh_shared_u32, array, index);
+}
+
+// Unsigned division and remainder by a compile-time constant. Shifts handle powers of two; other
+// divisors use an exact round-up magic multiplier when one fits in 32 bits, else the runtime op.
+std::pair<Id, Id> EmitConstantDivMod(Sirit::Module& module, Id u32_type, Id value, u32 divisor) {
+    const auto constant = [&](u32 v) { return module.Constant(u32_type, v); };
+    if (divisor <= 1) {
+        return {value, constant(0)};
+    }
+    if ((divisor & (divisor - 1)) == 0) {
+        const u32 shift{static_cast<u32>(std::countr_zero(divisor))};
+        const Id quotient{module.OpShiftRightLogical(u32_type, value, constant(shift))};
+        const Id remainder{module.OpBitwiseAnd(u32_type, value, constant(divisor - 1))};
+        return {quotient, remainder};
+    }
+    const u32 l{static_cast<u32>(31 - std::countl_zero(divisor))};
+    if (l <= 30) {
+        const uint64_t power{uint64_t{1} << (32 + l)};
+        const uint64_t magic{(power + divisor - 1) / divisor};
+        // Rounding up adds at most error / (divisor * 2^(32+l)) to the quotient; below 1/divisor
+        // when error < 2^l, so floor(value * magic / 2^(32+l)) equals value / divisor.
+        const uint64_t error{(divisor - power % divisor) % divisor};
+        if (magic < (uint64_t{1} << 32) && error < (uint64_t{1} << l)) {
+            const Id wide_type{module.TypeVector(u32_type, 2)};
+            const Id product{
+                module.OpUMulExtended(wide_type, value, constant(static_cast<u32>(magic)))};
+            const Id high{module.OpCompositeExtract(u32_type, product, 1U)};
+            const Id quotient{module.OpShiftRightLogical(u32_type, high, constant(l))};
+            const Id remainder{module.OpISub(
+                u32_type, value, module.OpIMul(u32_type, quotient, constant(divisor)))};
+            return {quotient, remainder};
+        }
+    }
+    return {module.OpUDiv(u32_type, value, constant(divisor)),
+            module.OpUMod(u32_type, value, constant(divisor))};
 }
 
 // Runs body under `if (condition)`.
@@ -681,10 +719,9 @@ std::vector<u32> EmitMeshEmulationVertex(const Profile& profile, const MeshInfo&
     // Vertex i of the draw: corner i % k of primitive slot i / k (k vertices per primitive),
     // which belongs to workgroup slot / max_primitives.
     const Id draw_vertex{module.OpBitcast(u32_type, module.OpLoad(s32_type, vertex_index))};
-    const Id slot{module.OpUDiv(u32_type, draw_vertex, constant(corners))};
-    const Id corner{module.OpUMod(u32_type, draw_vertex, constant(corners))};
-    const Id workgroup{module.OpUDiv(u32_type, slot, constant(max_primitives))};
-    const Id primitive{module.OpUMod(u32_type, slot, constant(max_primitives))};
+    const auto [slot, corner]{EmitConstantDivMod(module, u32_type, draw_vertex, corners)};
+    const auto [workgroup, primitive]{
+        EmitConstantDivMod(module, u32_type, slot, max_primitives)};
     Id block{module.OpIMul(u32_type, workgroup, constant(MeshEmulationBlockWords(mesh)))};
     if (Sirit::ValidId(args)) {
         block = module.OpIAdd(
